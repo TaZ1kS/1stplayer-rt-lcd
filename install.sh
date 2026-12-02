@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Install the 1st Player RT LCD systemd service.
+# Install the 1st Player RT LCD service.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,6 +9,10 @@ UNIT="${UNIT:-/etc/systemd/system/1stplayer-rt-lcd.service}"
 UDEV="${UDEV:-/etc/udev/rules.d/99-1stplayer-rt-lcd.rules}"
 CONFIG="${CONFIG:-/etc/1stplayer-rt-lcd.conf}"
 
+SERVICE=1stplayer-rt-lcd
+SVDIR="${SVDIR:-/etc/sv}"
+RUNSVDIR="${RUNSVDIR:-}"
+INIT=auto
 INSTALL_SERVICE=1
 ANIMATION=""
 USE_TUI=1
@@ -17,7 +21,8 @@ usage() {
     cat <<'EOF'
 Usage: sudo ./install.sh [OPTIONS]
 
-  --no-service        install files and the udev rule without enabling the systemd unit
+  --init MODE         auto (default), systemd or runit
+  --no-service        install files and the udev rule without enabling the service
   --animation MODE    animation style: parallel (default), sequence or off
   --no-tui            do not show the animation menu
   -h, --help          show this help
@@ -101,6 +106,11 @@ choose_animation_tui() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --init)
+            [[ $# -ge 2 ]] || die "--init requires a value"
+            INIT="$2"
+            shift 2
+            ;;
         --no-service) INSTALL_SERVICE=0; shift ;;
         --animation)
             [[ $# -ge 2 ]] || die "--animation requires a value"
@@ -126,6 +136,33 @@ if [[ ${EUID} -ne 0 ]]; then
     exit 1
 fi
 
+if [[ ${INIT} == auto ]]; then
+    case "$(cat /proc/1/comm)" in
+        runit|runit-init) INIT=runit ;;
+        systemd) INIT=systemd ;;
+        *) die "Unknown init system. Choose --init systemd or --init runit." ;;
+    esac
+fi
+
+case "${INIT}" in
+    systemd) ;;
+    runit)
+        if [[ -z ${RUNSVDIR} ]]; then
+            for dir in /run/runit/runsvdir/current /var/service /etc/service; do
+                if [[ -d ${dir} ]]; then
+                    RUNSVDIR=${dir}
+                    break
+                fi
+            done
+        fi
+        if (( INSTALL_SERVICE )); then
+            [[ -n ${RUNSVDIR} && -d ${RUNSVDIR} ]] || die "Set RUNSVDIR to the active runsvdir directory."
+            RUNSVDIR=$(realpath -e -- "${RUNSVDIR}")
+        fi
+        ;;
+    *) die "Unknown init system: ${INIT}" ;;
+esac
+
 if [[ -z "${ANIMATION}" ]]; then
     if [[ ${USE_TUI} -eq 1 && -t 0 && -t 1 ]]; then
         choose_animation_tui
@@ -138,13 +175,33 @@ if ! valid_animation "${ANIMATION}"; then
     die "Unknown animation mode: ${ANIMATION} (use parallel, sequence or off)"
 fi
 
+if [[ ${INIT} == runit ]] && (( INSTALL_SERVICE )) && [[ -e ${RUNSVDIR}/${SERVICE} || -L ${RUNSVDIR}/${SERVICE} ]]; then
+    [[ $(realpath -m -- "${RUNSVDIR}/${SERVICE}") == $(realpath -m -- "${SVDIR}/${SERVICE}") ]] \
+        || die "Existing runit service points to a different directory: ${RUNSVDIR}/${SERVICE}"
+    sv -w 15 stop "${RUNSVDIR}/${SERVICE}"
+fi
+
 install -d "${PREFIX}/scripts" "${PREFIX}/docs" "${PREFIX}/assets"
 install -m 755 "${ROOT}/scripts/lcd.py" "${ROOT}/scripts/lcd_sym.py" "${ROOT}/scripts/unlock.py" "${PREFIX}/scripts/"
 install -m 644 "${ROOT}/README.md" "${ROOT}/README.en.md" "${ROOT}/CHANGELOG.md" "${ROOT}/LICENSE" "${PREFIX}/"
 install -m 644 "${ROOT}"/docs/*.md "${PREFIX}/docs/"
 install -m 644 "${ROOT}"/assets/*.svg "${PREFIX}/assets/"
-install -m 644 "${ROOT}/udev/99-1stplayer-rt-lcd.rules" "${UDEV}"
-install -m 644 "${ROOT}/systemd/1stplayer-rt-lcd.service" "${UNIT}"
+install -Dm 644 "${ROOT}/udev/99-1stplayer-rt-lcd.rules" "${UDEV}"
+if [[ ${INIT} == systemd ]]; then
+    install -Dm 644 "${ROOT}/systemd/1stplayer-rt-lcd.service" "${UNIT}"
+else
+    install -d "${SVDIR}/${SERVICE}/log" "/var/log/${SERVICE}"
+    install -m 755 "${ROOT}/runit/${SERVICE}/finish" "${SVDIR}/${SERVICE}/"
+    {
+        printf '%s\n' '#!/usr/bin/env bash' 'exec 2>&1' 'export PYTHONUNBUFFERED=1'
+        printf 'exec /usr/bin/python3 %q --wait /dev/1stplayer-rt-lcd\n' "${PREFIX}/scripts/lcd.py"
+    } > "${SVDIR}/${SERVICE}/run"
+    chmod 755 "${SVDIR}/${SERVICE}/run"
+    install -m 755 "${ROOT}/runit/${SERVICE}/log/run" "${SVDIR}/${SERVICE}/log/"
+    if [[ ! -e /var/log/${SERVICE}/config ]]; then
+        printf '%s\n' s262144 n4 > "/var/log/${SERVICE}/config"
+    fi
+fi
 
 install -d "$(dirname "${CONFIG}")"
 {
@@ -154,12 +211,14 @@ install -d "$(dirname "${CONFIG}")"
 } > "${CONFIG}"
 chmod 644 "${CONFIG}"
 
-systemctl daemon-reload
+if [[ ${INIT} == systemd ]]; then systemctl daemon-reload; fi
 
 # Зупиняємо старий сервіс, щоб він не встиг знову створити файл між очищенням
 # і udev trigger. Для --no-service нічого не зупиняємо.
 if [[ ${INSTALL_SERVICE} -eq 1 ]]; then
-    systemctl stop 1stplayer-rt-lcd.service 2>/dev/null || true
+    if [[ ${INIT} == systemd ]]; then
+        systemctl stop "${SERVICE}.service" 2>/dev/null || true
+    fi
 fi
 
 # Якщо дисплей перепідключався, стара версія сервісу могла створити звичайний
@@ -179,7 +238,17 @@ if ! udevadm trigger --subsystem-match=hidraw; then
     echo "Warning: could not trigger udev for hidraw" >&2
 fi
 
-if [[ ${INSTALL_SERVICE} -eq 1 ]]; then
+if (( INSTALL_SERVICE )) && [[ ${INIT} == runit ]]; then
+    if [[ ! -e ${RUNSVDIR}/${SERVICE} && ! -L ${RUNSVDIR}/${SERVICE} ]]; then
+        ln -s -- "${SVDIR}/${SERVICE}" "${RUNSVDIR}/${SERVICE}"
+    fi
+    # runsvdir discovers newly enabled services on its next scan.
+    for (( attempt=0; attempt<15; attempt++ )); do
+        [[ -p ${RUNSVDIR}/${SERVICE}/supervise/control ]] && break
+        sleep 1
+    done
+    sv -w 15 start "${RUNSVDIR}/${SERVICE}"
+elif (( INSTALL_SERVICE )); then
     systemctl enable 1stplayer-rt-lcd.service
     systemctl reset-failed 1stplayer-rt-lcd.service 2>/dev/null || true
     systemctl restart 1stplayer-rt-lcd.service
@@ -198,10 +267,13 @@ fi
 echo
 echo "Installed to ${PREFIX}"
 echo "Animation: ${ANIMATION}"
-if [[ ${INSTALL_SERVICE} -eq 1 ]]; then
+if (( INSTALL_SERVICE )) && [[ ${INIT} == runit ]]; then
+    echo "Status:  sudo sv status ${RUNSVDIR}/${SERVICE}"
+    echo "Logs:    sudo tail -f /var/log/${SERVICE}/current"
+elif (( INSTALL_SERVICE )); then
     echo "Status:  systemctl status 1stplayer-rt-lcd.service"
     echo "Logs:    journalctl -u 1stplayer-rt-lcd.service -f"
 else
     echo "System service not enabled (--no-service)."
-    echo "For a user service: make install-user-service"
+    if [[ ${INIT} == systemd ]]; then echo "For a user service: make install-user-service"; fi
 fi

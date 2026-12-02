@@ -373,3 +373,14 @@ The scripts write to the selected hidraw node. Make sure it is the display, not 
 [MIT](LICENSE) © 2026 TaZ1kS
 
 See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+## Installing on runit
+
+```bash
+sudo ./install.sh --init runit --no-tui
+sudo sv status /run/runit/runsvdir/current/1stplayer-rt-lcd
+sudo tail -f /var/log/1stplayer-rt-lcd/current
+```
+
+The installer detects runit from PID 1 and finds the service directory on
+Artix and Void. For a different location, pass `RUNSVDIR` through `sudo env`.
+Remove the service with `sudo ./uninstall.sh`.

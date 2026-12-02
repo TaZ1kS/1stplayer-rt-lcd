@@ -472,3 +472,14 @@ PR-и з новими картами, шрифтами та режимами в�
 <p align="center">
   <sub>Зроблено з ☕ та USB-сниффером. Якщо проєкт допоміг — постав зірку ⭐</sub>
 </p>
+## Встановлення на runit
+
+```bash
+sudo ./install.sh --init runit --no-tui
+sudo sv status /run/runit/runsvdir/current/1stplayer-rt-lcd
+sudo tail -f /var/log/1stplayer-rt-lcd/current
+```
+
+Інсталятор розпізнає runit автоматично за PID 1. Шлях до активного каталогу
+служб визначається автоматично на Artix і Void. Для іншого розташування
+передай `RUNSVDIR` через `sudo env`. Видалення: `sudo ./uninstall.sh`.
